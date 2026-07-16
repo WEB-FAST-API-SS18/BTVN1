@@ -1,96 +1,86 @@
-from fastapi import FastAPI, Depends, HTTPException, status
-from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, func
-from sqlalchemy.orm import relationship, Session
-from datetime import datetime
+from fastapi import FastAPI, HTTPException, Depends
+from sqlalchemy import Column, Integer, String, ForeignKey, create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker, relationship, Session
 from pydantic import BaseModel
+from typing import List
 
-# --- 1. SQLALCHEMY MODELS ---
+# --- CẤU HÌNH DATABASE (Bạn thay đổi thông tin kết nối MySQL của bạn ở đây) ---
+SQLALCHEMY_DATABASE_URL = "mysql+pymysql://user:password@localhost/dbname"
+engine = create_engine(SQLALCHEMY_DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+# --- MODELS (SQLAlchemy) ---
+class Course(Base):
+    __tablename__ = "courses"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(255))
+    status = Column(String(50)) # OPEN hoặc CLOSED
 
 class Student(Base):
     __tablename__ = "students"
     id = Column(Integer, primary_key=True, index=True)
-    student_code = Column(String(20), unique=True, index=True)
-    full_name = Column(String(100))
-    email = Column(String(100), unique=True)
-    status = Column(String(20), default="ACTIVE") # ACTIVE, INACTIVE
+    full_name = Column(String(255))
+    email = Column(String(255), unique=True)
+    status = Column(String(50)) # ACTIVE hoặc INACTIVE
 
-    registrations = relationship("Registration", back_populates="student")
-
-class Workshop(Base):
-    __tablename__ = "workshops"
-    id = Column(Integer, primary_key=True, index=True)
-    title = Column(String(200))
-    maximum_participants = Column(Integer)
-    status = Column(String(20), default="OPEN") # OPEN, CLOSED
-    
-    registrations = relationship("Registration", back_populates="workshop")
-
-class Registration(Base):
-    __tablename__ = "registrations"
+class Enrollment(Base):
+    __tablename__ = "enrollments"
     id = Column(Integer, primary_key=True, index=True)
     student_id = Column(Integer, ForeignKey("students.id"))
-    workshop_id = Column(Integer, ForeignKey("workshops.id"))
-    registered_at = Column(DateTime, default=datetime.utcnow)
-    status = Column(String(20), default="REGISTERED") # REGISTERED, CANCELLED
+    course_id = Column(Integer, ForeignKey("courses.id"))
+    status = Column(String(50)) # STUDYING, CANCELLED hoặc COMPLETED
 
-    student = relationship("Student", back_populates="registrations")
-    workshop = relationship("Workshop", back_populates="registrations")
+# --- SCHEMAS (Pydantic - Dùng để định dạng Output) ---
+class StudentOut(BaseModel):
+    id: int
+    full_name: str
+    email: str
 
-# --- 2. PYDANTIC SCHEMAS ---
+class CourseStudentsResponse(BaseModel):
+    course_id: int
+    course_name: str
+    total_students: int
+    students: List[StudentOut]
 
-class RegistrationCreate(BaseModel):
-    student_id: int
-    workshop_id: int
+# --- APP FASTAPI ---
+app = FastAPI()
 
-# --- 3. API ĐĂNG KÝ WORKSHOP (CORE LOGIC) ---
+# Dependency lấy DB session
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
-@app.post("/registrations", status_code=status.HTTP_201_CREATED)
-def register_workshop(req: RegistrationCreate, db: Session = Depends(get_db)):
-    
-    # 1. Kiểm tra sinh viên tồn tại và ACTIVE (Yêu cầu 9 & Nghiệp vụ)
-    student = db.query(Student).filter(Student.id == req.student_id).first()
-    if not student:
-        raise HTTPException(status_code=404, detail="Sinh viên không tồn tại")
-    if student.status != "ACTIVE":
-        raise HTTPException(status_code=400, detail="Sinh viên không đủ điều kiện đăng ký")
+# --- API ENDPOINT ---
+@app.get("/courses/{course_id}/students", response_model=CourseStudentsResponse)
+def get_students_of_course(course_id: int, db: Session = Depends(get_db)):
+    # 1. Kiểm tra khóa học tồn tại
+    course = db.query(Course).filter(Course.id == course_id).first()
+    if not course:
+        raise HTTPException(status_code=404, detail="Course not found")
 
-    # 2. Kiểm tra workshop tồn tại (Yêu cầu 10)
-    workshop = db.query(Workshop).filter(Workshop.id == req.workshop_id).first()
-    if not workshop:
-        raise HTTPException(status_code=404, detail="Workshop không tồn tại")
-
-    # 3. Kiểm tra trạng thái workshop (Yêu cầu 7)
-    if workshop.status != "OPEN":
-        raise HTTPException(status_code=400, detail="Workshop đã đóng đăng ký")
-
-    # 4. Kiểm tra đăng ký trùng (Yêu cầu 6)
-    existing_reg = db.query(Registration).filter(
-        Registration.student_id == req.student_id,
-        Registration.workshop_id == req.workshop_id,
-        Registration.status == "REGISTERED"
-    ).first()
-    if existing_reg:
-        raise HTTPException(status_code=400, detail="Bạn đã đăng ký workshop này rồi")
-
-    # 5. Kiểm tra giới hạn số lượng người (Yêu cầu 8)
-    current_participants = db.query(func.count(Registration.id)).filter(
-        Registration.workshop_id == req.workshop_id,
-        Registration.status == "REGISTERED"
-    ).scalar()
-    
-    if current_participants >= workshop.maximum_participants:
-        # Auto đổi trạng thái workshop thành CLOSED nếu vừa đủ người
-        workshop.status = "CLOSED"
-        db.commit()
-        raise HTTPException(status_code=400, detail="Workshop đã đủ số lượng người tham gia")
-
-    # 6. Hợp lệ -> Tạo đăng ký mới
-    new_registration = Registration(
-        student_id=req.student_id,
-        workshop_id=req.workshop_id
+    # 2. Truy vấn danh sách sinh viên bằng giải pháp JOIN
+    students_query = (
+        db.query(Student)
+        .join(Enrollment, Student.id == Enrollment.student_id)
+        .filter(
+            Enrollment.course_id == course_id,
+            Enrollment.status.in_(["STUDYING", "COMPLETED"]),
+            Student.status == "ACTIVE"
+        )
+        .distinct()
+        .order_by(Student.full_name.asc())
+        .all()
     )
-    db.add(new_registration)
-    db.commit()
-    db.refresh(new_registration)
 
-    return {"message": "Đăng ký thành công", "data": new_registration}
+    # 3. Định dạng đầu ra
+    # Nếu danh sách rỗng, len(students_query) sẽ bằng 0 và Pydantic tự parse ra []
+    return {
+        "course_id": course.id,
+        "course_name": course.name,
+        "total_students": len(students_query),
+        "students": students_query
+    }
